@@ -1,23 +1,30 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 # SPDX-FileCopyrightText: 2026 XMV Solutions GmbH
 # SPDX-FileContributor: David Koller <david.koller@xmv.de>
-"""ol_calendar_create_event_draft — create a tentative event with no auto-invite.
+"""ol_calendar_create_event_draft — create an event in the user's calendar, unsent.
 
-Wraps `POST /me/events`. The crucial property: `responseRequested=False`
-on the payload, which tells Microsoft Graph "don't email anyone an
-invitation". The event lands on the user's calendar as a tentative
-plan; the human reviews it in Outlook and clicks Send Invitation
-manually if they want attendees notified.
+Wraps `POST /me/events`. Microsoft Graph sends invitations the moment an
+event with attendees exists in the organiser's calendar; that cannot be
+configured, and `responseRequested=false` does not prevent it. So this
+tool **never puts attendees on the event**. The planned required,
+optional and resource attendees are kept in this profile's invitation
+store (`event_invitations.py`) and returned to the caller. Nobody
+receives anything.
 
-**Never sends invitations.** There is no `send_invitation` tool. This
-tool's reach ends at "tentative event saved on calendar".
+What happens next is up to the operator:
+
+- With `OUTLOOK_ALLOW_INVITATIONS=true`, `ol_calendar_send_invitations`
+  adds the planned attendees with one PATCH, which is when Graph sends.
+- Without it, the event stays a plain appointment; the human adds the
+  attendees in Outlook and sends from there.
+
+`online_meeting=True` sets `isOnlineMeeting` with provider
+`teamsForBusiness`, so Graph creates the Teams meeting and its join link
+on the event straight away. That happens without attendees too.
 
 Per docs/spikes/2026-05-08-v02-drafts-spikes.md § 3, this tool
 **warns and creates** on overlap rather than refusing — matches
-Outlook's own UX. The response carries a `warnings` array; the agent
-+ human decide what to do with it. Calling code that wants strict
-no-overlap behaviour can inspect `warnings` and call
-`ol_calendar_discard_event_draft` to roll back.
+Outlook's own UX. The response carries a `warnings` array.
 
 Body shape mirrors `ol_email_create_draft`: `body=` is Markdown
 (rendered safe), `body_html=` is raw HTML, mutually exclusive.
@@ -31,8 +38,11 @@ import httpx
 
 from outlook_mcp.auth import get_token
 from outlook_mcp.draft_registry import DraftEntry, DraftRegistry, now
-from outlook_mcp.markdown import markdown_to_html
+from outlook_mcp.event_invitations import InvitationState, InvitationStore
 from outlook_mcp.tools._common import GRAPH_BASE, auth_headers
+from outlook_mcp.tools._events import body_payload, join_url, normalise_attendees
+
+_TOOL = "ol_calendar_create_event_draft"
 
 
 def create_event_draft(
@@ -42,67 +52,65 @@ def create_event_draft(
     end: str,
     time_zone: str = "UTC",
     attendees: list[str] | None = None,
+    optional_attendees: list[str] | None = None,
+    resource_attendees: list[str] | None = None,
+    online_meeting: bool = False,
     body: str | None = None,
     body_html: str | None = None,
     location: str | None = None,
     profile: str = "default",
     http: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    """Create a tentative calendar event. Returns
-    `{ event_id, web_url, warnings: list[dict] }`.
+    """Create an event without attendees and record the planned ones.
 
-    `start` / `end` are ISO 8601 datetimes. `time_zone` is the
-    IANA-style name Microsoft accepts (e.g. "Europe/Berlin",
-    "Pacific Standard Time", "UTC"). The default is UTC for
-    determinism.
+    Returns `{event_id, web_url, warnings, planned_attendees,
+    invitations_sent, online_meeting, join_url}`. `invitations_sent`
+    is always False here. `join_url` is the Teams link when
+    `online_meeting=True` and Graph returned it in the create response.
 
-    `responseRequested=False` is hard-coded on the payload so Graph
-    never auto-sends invitations. The human reviews + decides.
-
-    Conflict detection (per spike § 3): after creating, the tool does
-    one extra Graph round-trip on `/me/calendarView` for the
-    [start, end] window and reports any overlapping events as
-    `warnings = [{type: "overlap", with: {subject, start, end, organizer}}]`.
-    The draft is created either way — the agent decides how to react.
+    `attendees` are required attendees, `optional_attendees` optional
+    ones, `resource_attendees` rooms or equipment (Graph type
+    `resource`). `start` / `end` are ISO 8601 datetimes in `time_zone`.
 
     Raises:
-        ValueError: empty subject / start / end, both body kinds set.
+        ValueError: empty subject / start / end, both body kinds set,
+            an invalid or duplicated address.
         httpx.HTTPStatusError: non-2xx Graph response.
         outlook_mcp.auth.AuthRequiredError: no usable cached token.
     """
     if not subject or not subject.strip():
-        raise ValueError("ol_calendar_create_event_draft: subject must be non-empty")
+        raise ValueError(f"{_TOOL}: subject must be non-empty")
     if not start or not start.strip():
-        raise ValueError("ol_calendar_create_event_draft: start must be non-empty")
+        raise ValueError(f"{_TOOL}: start must be non-empty")
     if not end or not end.strip():
-        raise ValueError("ol_calendar_create_event_draft: end must be non-empty")
-    if body is not None and body_html is not None:
-        raise ValueError(
-            "ol_calendar_create_event_draft: pass `body` (Markdown) OR `body_html`, not both",
-        )
-
-    if body_html is not None:
-        body_payload: dict[str, str] | None = {"contentType": "html", "content": body_html}
-    elif body is not None:
-        body_payload = {"contentType": "html", "content": markdown_to_html(body)}
-    else:
-        body_payload = None
+        raise ValueError(f"{_TOOL}: end must be non-empty")
+    body_json = body_payload(body, body_html, tool=_TOOL)
+    planned = normalise_attendees(
+        required=attendees,
+        optional=optional_attendees,
+        resources=resource_attendees,
+        tool=_TOOL,
+    )
 
     payload: dict[str, Any] = {
         "subject": subject,
         "start": {"dateTime": start, "timeZone": time_zone},
         "end": {"dateTime": end, "timeZone": time_zone},
-        # The defining property of this tool: never auto-send invites.
-        "responseRequested": False,
+        # Only meaningful once attendees are added by the send step:
+        # a meeting should ask its invitees to respond. With no
+        # attendees planned the event is an appointment and nobody is
+        # asked anything.
+        "responseRequested": not planned.is_empty(),
     }
-    if body_payload is not None:
-        payload["body"] = body_payload
-    if attendees:
-        payload["attendees"] = [
-            {"emailAddress": {"address": addr}, "type": "required"} for addr in attendees
-        ]
+    # The defining property of this tool: no `attendees` key, ever.
+    # Graph would send invitations on create, unconditionally.
+    if body_json is not None:
+        payload["body"] = body_json
     if location:
         payload["location"] = {"displayName": location}
+    if online_meeting:
+        payload["isOnlineMeeting"] = True
+        payload["onlineMeetingProvider"] = "teamsForBusiness"
 
     token = get_token(profile)
     headers = {**auth_headers(token), "Content-Type": "application/json"}
@@ -145,8 +153,19 @@ def create_event_draft(
             created_at=now(),
         )
     )
+    InvitationStore(profile=profile).put(
+        InvitationState(event_id=event_id, attendees=planned, online_meeting=online_meeting)
+    )
 
-    return {"event_id": event_id, "web_url": web_url, "warnings": warnings}
+    return {
+        "event_id": event_id,
+        "web_url": web_url,
+        "warnings": warnings,
+        "planned_attendees": planned.as_dict(),
+        "invitations_sent": False,
+        "online_meeting": online_meeting,
+        "join_url": join_url(event) if isinstance(event, dict) else None,
+    }
 
 
 def _detect_overlaps(

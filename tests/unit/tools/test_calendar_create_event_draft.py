@@ -3,10 +3,12 @@
 # SPDX-FileContributor: David Koller <david.koller@xmv.de>
 """Unit tests for ol_calendar_create_event_draft.
 
-Pins three load-bearing properties:
+Pins the load-bearing properties:
 
-1. `responseRequested: False` is on every outbound payload — the
-   never-auto-invite rule.
+1. No `attendees` key on the POST payload, ever. Graph sends
+   invitations on create whenever an event carries attendees, and
+   that cannot be configured; the planned attendees go to the local
+   invitation store instead.
 2. Conflict detection runs after create and reports overlaps as
    structured warnings, but does NOT abort the create.
 3. Registry side effect: the new event is recorded as kind="event".
@@ -17,6 +19,7 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -25,6 +28,7 @@ import respx
 from outlook_mcp.auth import get_token
 from outlook_mcp.auth.tokens import CachedToken
 from outlook_mcp.draft_registry import DraftRegistry
+from outlook_mcp.event_invitations import InvitationStore
 from outlook_mcp.tools.calendar_create_event_draft import create_event_draft
 
 EVENTS_URL = "https://graph.microsoft.com/v1.0/me/events"
@@ -78,23 +82,150 @@ def isolated_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @respx.mock
-def test_create_event_draft_sets_response_requested_false(
+def test_create_event_draft_never_puts_attendees_on_the_event(
     fresh_token: None, isolated_registry: Path
 ) -> None:
-    """Hard-coded `responseRequested: False` MUST be on every payload.
-    If this regresses, attendees would receive surprise meeting
-    invitations from a tool the user thought was creating drafts."""
+    """If this regresses, every attendee receives an invitation the
+    moment the agent "creates a draft"."""
     del fresh_token, isolated_registry
     create_route = respx.post(EVENTS_URL).respond(json={"id": "ev-1", "webLink": "x"})
+    respx.get(CAL_VIEW_URL).respond(json={"value": []})
+    result = create_event_draft(
+        subject="Quick chat",
+        start="2026-05-09T14:00:00",
+        end="2026-05-09T14:30:00",
+        attendees=["anna@example.com"],
+        optional_attendees=["bob@example.com"],
+        resource_attendees=["room-1@example.com"],
+    )
+    sent = json.loads(create_route.calls.last.request.read())
+    assert "attendees" not in sent
+    assert result["invitations_sent"] is False
+    assert result["planned_attendees"] == {
+        "required": ["anna@example.com"],
+        "optional": ["bob@example.com"],
+        "resources": ["room-1@example.com"],
+    }
+
+
+@respx.mock
+def test_create_event_draft_records_planned_attendees_locally(
+    fresh_token: None, isolated_registry: Path
+) -> None:
+    del fresh_token, isolated_registry
+    respx.post(EVENTS_URL).respond(json={"id": "ev-1", "webLink": "x"})
     respx.get(CAL_VIEW_URL).respond(json={"value": []})
     create_event_draft(
         subject="Quick chat",
         start="2026-05-09T14:00:00",
         end="2026-05-09T14:30:00",
         attendees=["anna@example.com"],
+        optional_attendees=["bob@example.com"],
+        online_meeting=True,
     )
-    sent = json.loads(create_route.calls.last.request.read())
-    assert sent["responseRequested"] is False
+    state = InvitationStore(profile="default").get("ev-1")
+    assert state is not None
+    assert state.sent is False
+    assert state.online_meeting is True
+    assert state.attendees.required == ("anna@example.com",)
+    assert state.attendees.optional == ("bob@example.com",)
+
+
+@respx.mock
+def test_create_event_draft_response_requested_follows_planned_attendees(
+    fresh_token: None, isolated_registry: Path
+) -> None:
+    """A meeting asks invitees to respond once it is sent; an
+    appointment without attendees asks nobody anything."""
+    del fresh_token, isolated_registry
+    route = respx.post(EVENTS_URL).respond(json={"id": "ev-1", "webLink": "x"})
+    respx.get(CAL_VIEW_URL).respond(json={"value": []})
+    create_event_draft(subject="a", start="2026-05-09T14:00:00", end="2026-05-09T14:30:00")
+    assert json.loads(route.calls.last.request.read())["responseRequested"] is False
+    create_event_draft(
+        subject="b",
+        start="2026-05-09T14:00:00",
+        end="2026-05-09T14:30:00",
+        attendees=["anna@example.com"],
+    )
+    assert json.loads(route.calls.last.request.read())["responseRequested"] is True
+
+
+@respx.mock
+def test_create_event_draft_online_meeting_requests_teams(
+    fresh_token: None, isolated_registry: Path
+) -> None:
+    del fresh_token, isolated_registry
+    route = respx.post(EVENTS_URL).respond(
+        json={
+            "id": "ev-1",
+            "webLink": "x",
+            "isOnlineMeeting": True,
+            "onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/abc"},
+        }
+    )
+    respx.get(CAL_VIEW_URL).respond(json={"value": []})
+    result = create_event_draft(
+        subject="Teams",
+        start="2026-05-09T14:00:00",
+        end="2026-05-09T14:30:00",
+        online_meeting=True,
+    )
+    sent = json.loads(route.calls.last.request.read())
+    assert sent["isOnlineMeeting"] is True
+    assert sent["onlineMeetingProvider"] == "teamsForBusiness"
+    assert result["join_url"] == "https://teams.microsoft.com/l/meetup-join/abc"
+    assert result["online_meeting"] is True
+
+
+@respx.mock
+def test_create_event_draft_without_online_meeting_sends_no_teams_keys(
+    fresh_token: None, isolated_registry: Path
+) -> None:
+    del fresh_token, isolated_registry
+    route = respx.post(EVENTS_URL).respond(json={"id": "ev-1", "webLink": "x"})
+    respx.get(CAL_VIEW_URL).respond(json={"value": []})
+    result = create_event_draft(subject="a", start="2026-05-09T14:00:00", end="2026-05-09T14:30:00")
+    sent = json.loads(route.calls.last.request.read())
+    assert "isOnlineMeeting" not in sent
+    assert "onlineMeetingProvider" not in sent
+    assert result["join_url"] is None
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"attendees": ["not-an-address"]}, "not an email address"),
+        ({"attendees": ["a@example.com"], "optional_attendees": ["A@example.com"]}, "both"),
+        ({"attendees": ["a b@example.com"]}, "not an email address"),
+    ],
+)
+def test_create_event_draft_rejects_bad_attendees_before_any_call(
+    fresh_token: None, isolated_registry: Path, kwargs: dict[str, Any], match: str
+) -> None:
+    del fresh_token, isolated_registry
+    with respx.mock(base_url="https://graph.microsoft.com") as router:
+        with pytest.raises(ValueError, match=match):
+            create_event_draft(
+                subject="x", start="2026-05-09T14:00:00", end="2026-05-09T14:30:00", **kwargs
+            )
+        assert not router.calls
+
+
+@respx.mock
+def test_create_event_draft_deduplicates_within_a_list(
+    fresh_token: None, isolated_registry: Path
+) -> None:
+    del fresh_token, isolated_registry
+    respx.post(EVENTS_URL).respond(json={"id": "ev-1", "webLink": "x"})
+    respx.get(CAL_VIEW_URL).respond(json={"value": []})
+    result = create_event_draft(
+        subject="x",
+        start="2026-05-09T14:00:00",
+        end="2026-05-09T14:30:00",
+        attendees=["anna@example.com", " Anna@example.com "],
+    )
+    assert result["planned_attendees"]["required"] == ["anna@example.com"]
 
 
 # ---------------------------------------------------------------------
@@ -120,10 +251,7 @@ def test_create_event_draft_payload_shape(fresh_token: None, isolated_registry: 
     assert sent["subject"] == "Q1 planning"
     assert sent["start"] == {"dateTime": "2026-05-09T09:00:00", "timeZone": "Europe/Berlin"}
     assert sent["end"] == {"dateTime": "2026-05-09T10:00:00", "timeZone": "Europe/Berlin"}
-    assert sent["attendees"] == [
-        {"emailAddress": {"address": "anna@example.com"}, "type": "required"},
-        {"emailAddress": {"address": "bob@example.com"}, "type": "required"},
-    ]
+    assert "attendees" not in sent
     assert sent["body"]["contentType"] == "html"
     assert "<strong>agenda</strong>" in sent["body"]["content"]
     assert sent["location"]["displayName"] == "Office"
