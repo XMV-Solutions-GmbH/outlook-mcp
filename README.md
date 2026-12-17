@@ -34,7 +34,8 @@ Concretely, the agent gets these tools:
 | `ol_calendar_search`, `ol_calendar_list_events` | reads calendar | nothing changes |
 | `ol_status` | shows pending drafts created by this profile | nothing changes |
 | *(v0.2)* `ol_email_create_draft`, `ol_email_update_draft` | creates drafts in your Drafts folder | a draft appears — **you** review and click Send |
-| *(v0.2)* `ol_calendar_create_event_draft` | creates a tentative event with `responseRequested=False` | a draft event sits on your calendar — **you** send invites |
+| `ol_calendar_create_event_draft`, `ol_calendar_update_event_draft` | creates or edits an event **without attendees**, keeps the planned ones aside | an event without attendees sits on your calendar; nobody is invited |
+| `ol_calendar_send_invitations`, `ol_calendar_update_meeting`, `ol_calendar_cancel_event` *(only with `OUTLOOK_ALLOW_INVITATIONS=true`)* | sends, updates or cancels a meeting it created, after you approve | invitations, updates or cancellations go to the attendees |
 
 Every action is attributed to the human who signed in once via Microsoft's standard Device Code login. No service-account "robot" identity. **The default install does not request `Mail.Send`**, and registers no tool that could send: there is no `ol_email_send_draft` to call. At a *first* sign-in the consent prompt does not include "this app can send mail as you", which is the line tenant admins (and your auditor) actually care about. Sending is opt-in via `OUTLOOK_ALLOW_SEND=true` (v0.3+) — see [Sending: opt-in](#sending-opt-in-via-outlook_allow_send) — and even when enabled, the agent never auto-sends; the human reviews each draft before any send tool call.
 
@@ -195,13 +196,13 @@ reaching Graph.
 | `ol_email_update_draft(draft_id, …)` | Updates a draft created by this profile. |
 | `ol_email_list_drafts(profile_only=True)` | Lists drafts created by this profile. |
 | `ol_email_discard_draft(draft_id)` | Deletes a draft created by this profile. |
-| `ol_calendar_create_event_draft(subject, start, end, attendees?, body?, location?)` | Creates a tentative event with `responseRequested=False` so no invites auto-send. |
-| `ol_calendar_discard_event_draft(event_id)` | Removes an event draft created by this profile. |
+| `ol_calendar_create_event_draft(subject, start, end, time_zone?, attendees?, optional_attendees?, resource_attendees?, online_meeting?, body?, location?)` | Creates the event **without attendees**, so nobody is invited; the planned attendees are kept by this server and returned. `online_meeting=true` makes it a Teams meeting. See [Calendar invitations](#calendar-invitations-opt-in-via-outlook_allow_invitations). |
+| `ol_calendar_update_event_draft(event_id, …)` | Edits an event whose invitations have not been sent. Reaches nobody. |
+| `ol_calendar_discard_event_draft(event_id)` | Removes an event created by this profile. Refuses one that has attendees, because deleting a meeting sends a cancellation. |
 
 ### Explicitly NOT exposed (by design)
 
-- `send_email` / `send_draft` — human-only action, perform in Outlook UI.
-- `send_calendar_invitation` — same.
+- Autonomous sending of any kind. Mail goes out only through `ol_email_send_draft` (`OUTLOOK_ALLOW_SEND=true`), meeting mail only through the three invitation tools (`OUTLOOK_ALLOW_INVITATIONS=true`), each called with the id of an item this profile created.
 - `delete_email` / `archive_email` — read-only on inbox; user manages their own mailbox state.
 - Bulk operations on mails the user did not author or did not create as drafts via this MCP — defensive against fat-finger mass changes.
 
@@ -238,7 +239,7 @@ When a personal-account agent calls a tool with a non-None `mailbox=`, the MCP s
 - `Mail.ReadWrite` — create / update / discard drafts (v0.2)
 - `Mail.Send` — send a draft (v0.3+). Only requested when `OUTLOOK_ALLOW_SEND=true` is set. The default install never requests this scope; the consent screen stays drafts-only.
 - `Calendars.Read` — read events
-- `Calendars.ReadWrite` — create / update / discard event drafts (v0.2)
+- `Calendars.ReadWrite` — create / update / discard events; with `OUTLOOK_ALLOW_INVITATIONS=true` also send, update and cancel meeting invitations (Graph needs no other scope for meeting mail)
 - `User.Read` — basic profile (signed-in user identification)
 - `offline_access` — refresh tokens
 
@@ -266,10 +267,38 @@ For agent-driven workflows that close the loop ("draft, review, send" all in one
 What this changes:
 
 1. The next `mcp-server-outlook login` request additionally asks for `Mail.Send` consent. Microsoft's consent screen will explicitly include "send mail as you" — you have to click Approve.
-2. The MCP server registers an additional tool: `ol_email_send_draft(draft_id)`. It refuses to send any draft that's not in the per-profile registry (i.e. only sends drafts the agent itself created).
+2. The MCP server registers an additional tool: `ol_email_send_draft(draft_id)`. It refuses to send any draft that's not in the per-profile registry (i.e. only sends drafts the agent itself created), refuses a draft without recipients, and returns `sent_to` (to / cc / bcc) read from the draft just before sending.
 3. **Still no autonomous send.** The agent must explicitly call `ol_email_send_draft(draft_id)` with a specific draft id. Human-in-the-loop on every send: the user reviews the draft body and recipients in Outlook between `ol_email_create_draft` and `ol_email_send_draft`.
 
 If you're unsure whether you want this, leave the flag out. The default drafts-only mode is sufficient for the most common operator workflows.
+
+#### Calendar invitations: opt-in via `OUTLOOK_ALLOW_INVITATIONS`
+
+Microsoft Graph sends invitations the moment an event with attendees exists in the organiser's calendar, and that cannot be switched off (`responseRequested=false` does not stop it). So this server keeps "created" and "sent" apart:
+
+1. `ol_calendar_create_event_draft` creates the event **without attendees** and keeps the planned required, optional and resource attendees in `~/.cache/outlook-mcp/<profile>/event_invitations.json`. With `online_meeting=true` the Teams meeting and its join link are created straight away.
+2. You review subject, time, body and the returned `planned_attendees`. `ol_calendar_update_event_draft` changes any of them and still reaches nobody.
+3. `ol_calendar_send_invitations(event_id)` adds the planned attendees in a single PATCH. That is the moment Graph sends the meeting requests.
+4. `ol_calendar_update_meeting` changes a sent meeting (Graph sends updates; added attendees get an invitation, removed ones a cancellation). `ol_calendar_cancel_event` cancels with a comment when there are attendees, and deletes plainly when there are none.
+
+Enable it next to the drafts flag:
+
+```json
+"env": {
+  "OUTLOOK_ALLOW_DRAFTS": "true",
+  "OUTLOOK_ALLOW_SEND": "false",
+  "OUTLOOK_ALLOW_INVITATIONS": "true"
+}
+```
+
+- **No new consent.** Meeting mail goes out under `Calendars.ReadWrite`, which every install already requests. `Mail.Send` is not needed and the flag does not request it.
+- **Independent of `OUTLOOK_ALLOW_SEND`.** Allowing meeting requests does not allow arbitrary mail, and the reverse.
+- **Requires `OUTLOOK_ALLOW_DRAFTS=true`**; the server refuses to start otherwise.
+- **Only events this profile created**, and every tool reads the event's attendees from Graph before acting, so a meeting that was sent from Outlook is never sent twice or deleted silently.
+- Body changes on a Teams meeting are refused: the join information lives in the body and overwriting it disables the meeting. Edit the text in Outlook.
+- Every sending tool tells the agent that it reaches other people and needs your approval of recipients and content, and returns whom it reached.
+
+Without the flag, an event created by this server stays a plain appointment; add the attendees in Outlook and send from there. The full reasoning, with what Graph does for each call, is in [`docs/proposals/0005-calendar-invitations.md`](docs/proposals/0005-calendar-invitations.md).
 
 #### Service-principal mode (unattended automation)
 
@@ -318,15 +347,16 @@ Agent:  [ol_login_begin() returns success]
 
 ### Safety model
 
-Seven layers of "don't accidentally do something irreversible":
+Eight layers of "don't accidentally do something irreversible":
 
 1. **Your MCP client (Claude Code) prompts before each tool call by default.** Read tools are flagged read-only; draft tools are flagged "creates draft (no send)"; send + delete tools are flagged destructive — you see the difference at the prompt.
 2. **Drafts opt-in via env (v0.2).** Without `OUTLOOK_ALLOW_DRAFTS=true`, the draft-creation tools aren't even registered. The agent literally can't draft.
 3. **Send opt-in via a separate env (v0.3).** Without `OUTLOOK_ALLOW_SEND=true`, the send tool is not registered AND `Mail.Send` is not in the OAuth scope request. The default consent screen stays drafts-only.
 4. **Shared-mailbox opt-in via a separate env (v0.5).** Without `OUTLOOK_ALLOW_SHARED_MAILBOXES=true`, the email tools' `mailbox` parameter is refused with a clear error AND `Mail.ReadWrite.Shared` is not in the OAuth scope request. Default-install agents can only see / modify the signed-in user's mailbox.
 5. **Group-mailbox opt-in via a separate env.** Without `OUTLOOK_ALLOW_GROUP_MAILBOXES=true`, `mailbox="group:<id>"` is refused AND `Group-Conversation.Read.All` is not in the OAuth scope request. Deliberately separate from the shared-mailbox flag: opting into one Sekretariats-Postfach should not also grant reading conversations across every group you belong to. Group access is read-only — write paths refuse it before reaching Graph.
-6. **Delete opt-in via a separate env (v0.5).** Without `OUTLOOK_ALLOW_DELETE=true`, `ol_email_delete` is not registered. Independent of the drafts/send chain — enabling drafts doesn't enable delete and vice versa.
-7. **Never autonomous send.** Even with both send + delete opt-ins active, the agent must explicitly call `ol_email_send_draft(draft_id)` / `ol_email_delete(message_id)` with the specific id. There is no path where an agent's tool call results in a sent email or deleted message without the human first being able to see the target in Outlook.
+6. **Invitations opt-in via a separate env.** Without `OUTLOOK_ALLOW_INVITATIONS=true`, no tool can put attendees on an event, so no meeting request, update or cancellation can be sent. Adds no scope.
+7. **Delete opt-in via a separate env (v0.5).** Without `OUTLOOK_ALLOW_DELETE=true`, `ol_email_delete` is not registered. Independent of the drafts/send chain — enabling drafts doesn't enable delete and vice versa.
+8. **Never autonomous send.** Even with the send, invitation and delete opt-ins active, the agent must explicitly call `ol_email_send_draft(draft_id)`, `ol_calendar_send_invitations(event_id)` / `ol_calendar_update_meeting` / `ol_calendar_cancel_event`, or `ol_email_delete(message_id)` with the specific id. There is no path where an agent's tool call results in a sent email, a sent invitation or a deleted message without the human first being able to review the target: in Outlook, and for an invitation in the `planned_attendees` the create tool returned.
 
 The threat model is "your local OS account is trusted" — same as `~/.ssh/id_rsa`, `gh` tokens, `aws` config. The tool isn't designed to defend against host compromise; it's designed to keep audit trails honest under normal use.
 
@@ -435,6 +465,8 @@ uv sync --extra dev
 # Harness (real Microsoft 365 sandbox; requires harness-profile login)
 ./tests/run_tests.sh harness
 ```
+
+The invitation flow sends real meeting mail, so it has no automated harness. `scripts/live_check_invitations.py` checks it by hand against your own calendar: one attendee (`--attendee`, a colleague in your own mail domain), one fixed subject, a confirmation prompt, and a clean-up that withdraws whatever it created. Read its docstring before running it.
 
 | Document | What's in it |
 |---|---|
