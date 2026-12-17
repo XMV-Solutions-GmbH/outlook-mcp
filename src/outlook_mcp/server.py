@@ -16,15 +16,20 @@ prompt — read-only tools get a different treatment from draft-creating
 ones. The annotations are part of our security story: if we lie
 here, the client can't make sensible safety decisions.
 
-**Read-only by default in v0.1.** Draft tools are not implemented in
-v0.1; v0.2 will add them gated by `OUTLOOK_ALLOW_DRAFTS=true`. The
-gating constant is exposed here so downstream tooling can import it
-without the registration plumbing changing shape.
+**Read-only by default.** Draft tools register only with
+`OUTLOOK_ALLOW_DRAFTS=true`.
 
-**No `send` tools — anywhere, ever.** Sending mail or sending an
-event invitation is exclusively a human action in Outlook. This is
-structural to the project and is NOT config-flag-able. Even with
-draft tools enabled in v0.2, no `send_*` tool will be added.
+**Sending is opt-in, per kind, and never autonomous.** Mail goes out
+only through `ol_email_send_draft` (`OUTLOOK_ALLOW_SEND=true`), meeting
+mail only through `ol_calendar_send_invitations`,
+`ol_calendar_update_meeting` and `ol_calendar_cancel_event`
+(`OUTLOOK_ALLOW_INVITATIONS=true`). Each needs an explicit call naming
+an item this profile created, its description tells the agent that it
+reaches other people and needs the operator's approval of recipients
+and content, and it returns whom it reached. No other tool reaches
+anybody: in particular `ol_calendar_create_event_draft` never puts
+attendees on an event, because Graph would send the invitations at
+once.
 """
 
 from __future__ import annotations
@@ -49,6 +54,7 @@ from outlook_mcp.auth.flow import (
     validate_consent_config,
 )
 from outlook_mcp.tools._common import is_group_mailbox
+from outlook_mcp.tools.calendar_cancel_event import cancel_event as _do_calendar_cancel_event
 from outlook_mcp.tools.calendar_create_event_draft import (
     create_event_draft as _do_calendar_create_event_draft,
 )
@@ -57,6 +63,15 @@ from outlook_mcp.tools.calendar_discard_event_draft import (
 )
 from outlook_mcp.tools.calendar_list_events import list_events as _do_calendar_list_events
 from outlook_mcp.tools.calendar_search import search as _do_calendar_search
+from outlook_mcp.tools.calendar_send_invitations import (
+    send_invitations as _do_calendar_send_invitations,
+)
+from outlook_mcp.tools.calendar_update_event import (
+    update_event_draft as _do_calendar_update_event_draft,
+)
+from outlook_mcp.tools.calendar_update_event import (
+    update_meeting as _do_calendar_update_meeting,
+)
 from outlook_mcp.tools.email_create_draft import create_draft as _do_email_create_draft
 from outlook_mcp.tools.email_delete import delete_message as _do_email_delete
 from outlook_mcp.tools.email_discard_draft import discard_draft as _do_email_discard_draft
@@ -75,6 +90,16 @@ PROFILE_ENV = "OUTLOOK_PROFILE"
 DEFAULT_PROFILE = "default"
 # Re-exported here for backwards-compat with v0.3.x importers.
 ALLOW_DRAFTS_ENV = _AUTH_FLOW_ALLOW_DRAFTS_ENV
+
+# Opening sentence of every tool description that reaches other people.
+# Kept in one place so all of them say the same thing; a unit test pins
+# that each sending tool starts with it.
+_REACHES_OTHERS = (
+    "REACHES OTHER PEOPLE: this call sends mail from the signed-in user's "
+    "account to other people. Call it only after the operator has "
+    "approved the recipients and the content in this conversation, and "
+    "report afterwards whom it was sent to. "
+)
 
 
 def _get_profile() -> str:
@@ -586,8 +611,10 @@ def register_write_tools(mcp_instance: MCPServer) -> None:
     themselves are real implementations; the gating is purely about
     whether the agent is offered them at tools/list time.
 
-    None of these tools sends mail or sends a calendar invitation.
-    `Mail.Send` is not a permission this server ever requests.
+    None of these tools sends mail or a calendar invitation, and none
+    reaches anybody but the signed-in user. The sending tools are
+    registered separately: `register_send_tools` and
+    `register_invitation_tools`.
     """
 
     @mcp_instance.tool(
@@ -720,19 +747,24 @@ def register_write_tools(mcp_instance: MCPServer) -> None:
             open_world_hint=False,
         ),
         description=(
-            "Create a tentative event on the user's calendar with "
-            "responseRequested=False (Microsoft Graph does NOT email "
-            "any invitations). The event lands as a tentative plan; "
-            "the human reviews it in Outlook and clicks Send "
-            "Invitation manually if attendees should be notified. "
-            "Returns {event_id, web_url, warnings}. `warnings` is a "
-            "list of overlap warnings — events already on the user's "
-            "calendar that intersect [start, end]. The draft is "
-            "created regardless of overlaps; the agent decides "
-            "whether to keep, edit, or roll back via "
-            "ol_calendar_discard_event_draft. Body input mirrors "
-            "ol_email_create_draft (Markdown via `body` or raw HTML "
-            "via `body_html`, mutually exclusive)."
+            "Create an event on the user's calendar WITHOUT sending "
+            "anything. Microsoft Graph sends invitations as soon as an "
+            "event carries attendees, so this tool never puts attendees "
+            "on the event: the planned `attendees` (required), "
+            "`optional_attendees` and `resource_attendees` (rooms, "
+            "equipment) are only recorded by this server and returned as "
+            "`planned_attendees`. Nobody is contacted. To invite them "
+            "later, use ol_calendar_send_invitations (only present when "
+            "the operator enabled OUTLOOK_ALLOW_INVITATIONS); otherwise "
+            "the human adds attendees in Outlook. `online_meeting=true` "
+            "makes it a Teams meeting; the join link is created at once "
+            "and returned as `join_url` when Graph supplies it. "
+            "Returns {event_id, web_url, warnings, planned_attendees, "
+            "invitations_sent (always false), online_meeting, join_url}. "
+            "`warnings` lists events already on the calendar that "
+            "intersect [start, end]; the event is created regardless. "
+            "Body input mirrors ol_email_create_draft (Markdown via "
+            "`body` or raw HTML via `body_html`, mutually exclusive)."
         ),
     )
     def ol_calendar_create_event_draft(
@@ -741,6 +773,9 @@ def register_write_tools(mcp_instance: MCPServer) -> None:
         end: str,
         time_zone: str = "UTC",
         attendees: list[str] | None = None,
+        optional_attendees: list[str] | None = None,
+        resource_attendees: list[str] | None = None,
+        online_meeting: bool = False,
         body: str | None = None,
         body_html: str | None = None,
         location: str | None = None,
@@ -751,9 +786,66 @@ def register_write_tools(mcp_instance: MCPServer) -> None:
             end=end,
             time_zone=time_zone,
             attendees=attendees,
+            optional_attendees=optional_attendees,
+            resource_attendees=resource_attendees,
+            online_meeting=online_meeting,
             body=body,
             body_html=body_html,
             location=location,
+            profile=_get_profile(),
+        )
+
+    @mcp_instance.tool(
+        annotations=ToolAnnotations(
+            title="Update Outlook Calendar Event Draft",
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+        description=(
+            "Change an event this MCP profile created whose invitations "
+            "have NOT been sent. Reaches nobody. Pass only what changes: "
+            "`subject`, `start` / `end` (in `time_zone`), `location`, "
+            "`body` or `body_html`, `online_meeting=true`. The attendee "
+            "lists `attendees`, `optional_attendees`, "
+            "`resource_attendees` change only the planned attendees "
+            "kept by this server (None = unchanged, [] = clear, list = "
+            "replace). Refuses once invitations were sent (use "
+            "ol_calendar_update_meeting), refuses a body change on a "
+            "Teams meeting (it would remove the join link), and "
+            "refuses events it did not create. Returns {event_id, "
+            "web_url, changed, planned_attendees, invitations_sent, "
+            "join_url}."
+        ),
+    )
+    def ol_calendar_update_event_draft(
+        event_id: str,
+        subject: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        time_zone: str = "UTC",
+        body: str | None = None,
+        body_html: str | None = None,
+        location: str | None = None,
+        attendees: list[str] | None = None,
+        optional_attendees: list[str] | None = None,
+        resource_attendees: list[str] | None = None,
+        online_meeting: bool | None = None,
+    ) -> dict[str, Any]:
+        return _do_calendar_update_event_draft(
+            event_id,
+            subject=subject,
+            start=start,
+            end=end,
+            time_zone=time_zone,
+            body=body,
+            body_html=body_html,
+            location=location,
+            attendees=attendees,
+            optional_attendees=optional_attendees,
+            resource_attendees=resource_attendees,
+            online_meeting=online_meeting,
             profile=_get_profile(),
         )
 
@@ -766,7 +858,10 @@ def register_write_tools(mcp_instance: MCPServer) -> None:
             open_world_hint=False,
         ),
         description=(
-            "Delete a calendar event this MCP profile created. "
+            "Delete a calendar event this MCP profile created. Reaches "
+            "nobody: refuses when the event has attendees in Graph, "
+            "because deleting a meeting sends them a cancellation (use "
+            "ol_calendar_cancel_event for that). "
             "Refuses to delete events not in this profile's draft "
             "registry — hand-created events in Outlook are off-limits. "
             "Idempotent: re-deleting an event already gone "
@@ -800,10 +895,10 @@ def register_send_tools(mcp_instance: MCPServer) -> None:
             read_only_hint=False,
             destructive_hint=True,
             idempotent_hint=False,
-            open_world_hint=False,
+            open_world_hint=True,
         ),
         description=(
-            "Send a draft this MCP profile created. Refuses to send "
+            _REACHES_OTHERS + "Send a draft this MCP profile created. Refuses to send "
             "drafts not in this profile's draft registry. Sending is "
             "irreversible — the draft moves from Drafts to Sent Items "
             "and is delivered to recipients. Only registered when the "
@@ -812,12 +907,124 @@ def register_send_tools(mcp_instance: MCPServer) -> None:
             "NOT send autonomously: the human reviews the draft in "
             "Outlook after ol_email_create_draft / "
             "ol_email_update_draft, then asks the agent to call this "
-            "tool with the specific draft_id. Returns "
-            "{draft_id, sent_at}."
+            "tool with the specific draft_id. Refuses a draft without "
+            "recipients. Returns {draft_id, subject, sent_to: {to, cc, "
+            "bcc}, sent_at}; tell the operator whom it was sent to."
         ),
     )
     def ol_email_send_draft(draft_id: str) -> dict[str, Any]:
         return _do_email_send_draft(draft_id, profile=_get_profile())
+
+
+def register_invitation_tools(mcp_instance: MCPServer) -> None:
+    """Register the meeting tools that send. Only invoked when both
+    `OUTLOOK_ALLOW_DRAFTS` AND `OUTLOOK_ALLOW_INVITATIONS` are true.
+
+    They act only on events this profile created. Graph sends meeting
+    mail under Calendars.ReadWrite, so no scope is added. See
+    docs/proposals/0005-calendar-invitations.md.
+    """
+
+    @mcp_instance.tool(
+        annotations=ToolAnnotations(
+            title="Send Outlook Meeting Invitations",
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
+        description=(
+            _REACHES_OTHERS + "Send the invitations of an event this MCP profile created "
+            "with ol_calendar_create_event_draft: adds the planned "
+            "attendees to the event, which makes Microsoft Graph send "
+            "the meeting request to each of them from the signed-in "
+            "user. Irreversible; a sent invitation can only be "
+            "followed by an update or a cancellation. Refuses events "
+            "it did not create, events already sent, events without "
+            "planned attendees and events that already carry attendees. "
+            "Returns {event_id, subject, start, end, sent_to: "
+            "{required, optional, resources}, sent_at, web_url, "
+            "join_url}; tell the operator whom it was sent to."
+        ),
+    )
+    def ol_calendar_send_invitations(event_id: str) -> dict[str, Any]:
+        return _do_calendar_send_invitations(event_id, profile=_get_profile())
+
+    @mcp_instance.tool(
+        annotations=ToolAnnotations(
+            title="Update Outlook Meeting (sends updates)",
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
+        description=(
+            _REACHES_OTHERS + "Change a meeting this MCP profile created and whose "
+            "invitations were sent. Microsoft Graph sends a meeting "
+            "update to the attendees, an invitation to added attendees "
+            "and a cancellation to removed ones. Pass only what "
+            "changes: `subject`, `start` / `end` (in `time_zone`), "
+            "`location`, `body` or `body_html` (refused on a Teams "
+            "meeting, it would remove the join link), and the attendee "
+            "lists `attendees`, `optional_attendees`, "
+            "`resource_attendees` (None = unchanged, list = replace "
+            "that type). Refuses unsent events (use "
+            "ol_calendar_update_event_draft) and removing every "
+            "attendee (use ol_calendar_cancel_event). Returns "
+            "{event_id, subject, changed, notified: {updated, invited, "
+            "removed}, attendees, sent_at}; tell the operator whom it "
+            "reached."
+        ),
+    )
+    def ol_calendar_update_meeting(
+        event_id: str,
+        subject: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        time_zone: str = "UTC",
+        body: str | None = None,
+        body_html: str | None = None,
+        location: str | None = None,
+        attendees: list[str] | None = None,
+        optional_attendees: list[str] | None = None,
+        resource_attendees: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return _do_calendar_update_meeting(
+            event_id,
+            subject=subject,
+            start=start,
+            end=end,
+            time_zone=time_zone,
+            body=body,
+            body_html=body_html,
+            location=location,
+            attendees=attendees,
+            optional_attendees=optional_attendees,
+            resource_attendees=resource_attendees,
+            profile=_get_profile(),
+        )
+
+    @mcp_instance.tool(
+        annotations=ToolAnnotations(
+            title="Cancel Outlook Meeting or Delete Event",
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=True,
+            open_world_hint=True,
+        ),
+        description=(
+            _REACHES_OTHERS + "Withdraw an event this MCP profile created. When the "
+            "event has attendees, Microsoft Graph sends each of them a "
+            "cancellation carrying `comment` and the event moves to "
+            "Deleted Items. Without attendees the event is simply "
+            "deleted and nobody is contacted. Refuses events it did not "
+            "create. Returns {event_id, subject, action ('cancelled', "
+            "'deleted' or 'already_gone'), notified, comment}; tell the "
+            "operator whom it reached."
+        ),
+    )
+    def ol_calendar_cancel_event(event_id: str, comment: str | None = None) -> dict[str, Any]:
+        return _do_calendar_cancel_event(event_id, comment=comment, profile=_get_profile())
 
 
 def register_delete_tools(mcp_instance: MCPServer) -> None:
@@ -834,6 +1041,7 @@ def register_delete_tools(mcp_instance: MCPServer) -> None:
       false   *     *                 *        read tools only
       true    false *                 *        + drafts (no send)
       true    true  *                 *        + send
+      (DRAFTS=true and INVITATIONS=true)          + meeting tools that send
       *       *     true              *        read tools accept mailbox=
       *       *     *                 true     + ol_email_delete
     """
@@ -977,6 +1185,8 @@ def _build_server() -> MCPServer:
         register_write_tools(server)
         if cfg.send:
             register_send_tools(server)
+        if cfg.invitations:
+            register_invitation_tools(server)
     if cfg.delete:
         register_delete_tools(server)
     _forbid_unknown_arguments(server)

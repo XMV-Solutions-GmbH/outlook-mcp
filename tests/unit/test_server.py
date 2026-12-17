@@ -673,3 +673,109 @@ def test_delete_tool_annotations_are_destructive() -> None:
     assert delete_tool.annotations.read_only_hint is False
     assert delete_tool.annotations.destructive_hint is True
     assert delete_tool.annotations.idempotent_hint is True
+
+
+# ---------------------------------------------------------------------
+# OUTLOOK_ALLOW_INVITATIONS — meeting tools that send
+# ---------------------------------------------------------------------
+
+_INVITATION_TOOLS = {
+    "ol_calendar_send_invitations",
+    "ol_calendar_update_meeting",
+    "ol_calendar_cancel_event",
+}
+_SENDING_TOOLS = {"ol_email_send_draft", *_INVITATION_TOOLS}
+
+
+def _build_with(monkeypatch: pytest.MonkeyPatch, **env: str | None) -> set[str]:
+    for name, value in env.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    from outlook_mcp.server import _build_server
+
+    return _list_tool_names(_build_server())
+
+
+def test_invitation_tools_absent_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = _build_with(
+        monkeypatch,
+        OUTLOOK_ALLOW_DRAFTS="true",
+        OUTLOOK_ALLOW_SEND="true",
+        OUTLOOK_ALLOW_INVITATIONS=None,
+    )
+    assert not names & _INVITATION_TOOLS
+    # The drafts tier gains the unsent-event editor, which reaches nobody.
+    assert "ol_calendar_update_event_draft" in names
+
+
+def test_invitation_tools_registered_when_switched_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = _build_with(
+        monkeypatch,
+        OUTLOOK_ALLOW_DRAFTS="true",
+        OUTLOOK_ALLOW_SEND="false",
+        OUTLOOK_ALLOW_INVITATIONS="true",
+    )
+    assert _INVITATION_TOOLS <= names
+    # Independent of mail sending.
+    assert "ol_email_send_draft" not in names
+
+
+def test_invitations_without_drafts_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(OutlookConsentNotConfiguredError, match="requires OUTLOOK_ALLOW_DRAFTS"):
+        _build_with(
+            monkeypatch,
+            OUTLOOK_ALLOW_DRAFTS="false",
+            OUTLOOK_ALLOW_SEND=None,
+            OUTLOOK_ALLOW_INVITATIONS="true",
+        )
+
+
+def test_invitations_typo_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(OutlookConsentNotConfiguredError, match="OUTLOOK_ALLOW_INVITATIONS"):
+        _build_with(
+            monkeypatch,
+            OUTLOOK_ALLOW_DRAFTS="true",
+            OUTLOOK_ALLOW_SEND="false",
+            OUTLOOK_ALLOW_INVITATIONS="yes",
+        )
+
+
+def test_invitations_flag_adds_no_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Meeting mail goes out under Calendars.ReadWrite; the flag must
+    not widen the consent screen, and in particular not add Mail.Send."""
+    from outlook_mcp.auth.flow import resolve_scopes
+
+    monkeypatch.setenv("OUTLOOK_ALLOW_DRAFTS", "true")
+    monkeypatch.setenv("OUTLOOK_ALLOW_SEND", "false")
+    monkeypatch.delenv("OUTLOOK_ALLOW_INVITATIONS", raising=False)
+    without = resolve_scopes()
+    monkeypatch.setenv("OUTLOOK_ALLOW_INVITATIONS", "true")
+    with_flag = resolve_scopes()
+    assert with_flag == without
+    assert "Mail.Send" not in with_flag
+    assert "Calendars.ReadWrite" in with_flag
+
+
+def test_every_sending_tool_says_it_reaches_other_people(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OUTLOOK_ALLOW_DRAFTS", "true")
+    monkeypatch.setenv("OUTLOOK_ALLOW_SEND", "true")
+    monkeypatch.setenv("OUTLOOK_ALLOW_INVITATIONS", "true")
+    from outlook_mcp.server import _build_server
+
+    tools = {t.name: t for t in asyncio.run(_build_server().list_tools())}
+    for name in _SENDING_TOOLS:
+        tool = tools[name]
+        description = tool.description or ""
+        assert description.startswith("REACHES OTHER PEOPLE"), name
+        assert "approved the recipients and the content" in description, name
+        assert tool.annotations is not None
+        assert tool.annotations.destructive_hint is True, name
+        assert tool.annotations.open_world_hint is True, name
+    # And no tool outside that set makes the claim, or sends.
+    for name, tool in tools.items():
+        if name not in _SENDING_TOOLS:
+            assert not (tool.description or "").startswith("REACHES OTHER PEOPLE"), name
