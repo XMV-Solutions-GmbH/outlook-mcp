@@ -20,6 +20,10 @@ Defensive: only drafts whose `graph_id` is in this profile's
 DraftRegistry can be sent. Hand-typed drafts in Outlook are
 off-limits — same defensive shape as `ol_email_update_draft` and
 `ol_email_discard_draft`.
+
+**Reaches other people.** Before sending, the tool reads the draft's
+subject and recipients from Graph and returns them, so the caller can
+report exactly whom the mail went to.
 """
 
 from __future__ import annotations
@@ -41,7 +45,10 @@ def send_draft(
     profile: str = "default",
     http: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    """Send a draft this profile created. Returns `{ draft_id, sent_at }`.
+    """Send a draft this profile created.
+
+    Returns `{draft_id, subject, sent_to: {to, cc, bcc}, sent_at}`.
+    `sent_to` is read from the draft immediately before the send call.
 
     On success: the draft is moved from Drafts to Sent Items by
     Microsoft, and the registry entry is removed (the agent can find
@@ -70,6 +77,27 @@ def send_draft(
     client = http if http is not None else httpx.Client(timeout=30.0)
     sent_at = datetime.now(UTC).isoformat()
     try:
+        draft_response = client.get(
+            f"{GRAPH_BASE}/me/messages/{draft_id}",
+            headers=auth_headers(token),
+            params={"$select": "subject,toRecipients,ccRecipients,bccRecipients,isDraft"},
+        )
+        draft_response.raise_for_status()
+        draft = draft_response.json()
+        if draft.get("isDraft") is False:
+            raise ValueError(
+                f"ol_email_send_draft: message {draft_id!r} is not a draft any more "
+                "(already sent?). Nothing was sent."
+            )
+        sent_to = {
+            "to": _addresses(draft.get("toRecipients")),
+            "cc": _addresses(draft.get("ccRecipients")),
+            "bcc": _addresses(draft.get("bccRecipients")),
+        }
+        if not any(sent_to.values()):
+            raise ValueError(
+                f"ol_email_send_draft: draft {draft_id!r} has no recipients. Nothing was sent."
+            )
         response = client.post(
             f"{GRAPH_BASE}/me/messages/{draft_id}/send",
             headers=auth_headers(token),
@@ -84,4 +112,19 @@ def send_draft(
             client.close()
 
     registry.remove(draft_id)
-    return {"draft_id": draft_id, "sent_at": sent_at}
+    return {
+        "draft_id": draft_id,
+        "subject": draft.get("subject"),
+        "sent_to": sent_to,
+        "sent_at": sent_at,
+    }
+
+
+def _addresses(recipients: Any) -> list[str]:
+    out: list[str] = []
+    for r in recipients or []:
+        if isinstance(r, dict):
+            addr = (r.get("emailAddress") or {}).get("address")
+            if addr:
+                out.append(str(addr))
+    return out
