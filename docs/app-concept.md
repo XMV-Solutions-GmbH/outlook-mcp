@@ -25,13 +25,13 @@ This MCP fixes all three: **local process per tenant, multi-profile**, **Microso
 1. **Read-only triage** — agent scans the user's inbox for actionable mails (questions, tasks, deadlines), surfaces them in a digest. No mutations.
 2. **Calendar awareness** — agent reads the user's calendar to know what's coming today/tomorrow, what conflicts exist, where free slots are.
 3. **Draft writing** — agent drafts replies or new emails based on the user's instruction (and reads of relevant SharePoint / Linear context). Drafts land in the user's Outlook drafts folder. **The user reviews and sends manually in Outlook.**
-4. **Calendar-event drafts** — agent prepares a tentative event (title, attendees, body) as a draft on the user's calendar. User reviews + sends invitation manually.
+4. **Calendar-event drafts** — agent prepares an event (title, planned required / optional / resource attendees, Teams link, body) on the user's calendar without sending anything. With `OUTLOOK_ALLOW_INVITATIONS=true` the agent sends, updates or cancels it on the operator's explicit approval; otherwise the user adds attendees and sends in Outlook.
 
 ---
 
 ## Non-goals
 
-- **Never autonomous send.** The default install does not register any `send_*` tool and does not request `Mail.Send`. Sending is opt-in via `OUTLOOK_ALLOW_SEND=true` (v0.3+); when enabled, the new `ol_email_send_draft(draft_id)` tool requires an explicit per-draft tool call after the human reviews the draft in Outlook. There is no path where the agent makes a sending decision autonomously. There is no `send_invitation` tool — calendar event drafts are created with `responseRequested=false` so Microsoft Graph never auto-emails attendees; the human clicks Send Invitation in Outlook manually.
+- **Never autonomous send.** The default install does not register any `send_*` tool and does not request `Mail.Send`. Sending is opt-in via `OUTLOOK_ALLOW_SEND=true` (v0.3+); when enabled, the new `ol_email_send_draft(draft_id)` tool requires an explicit per-draft tool call after the human reviews the draft in Outlook. There is no path where the agent makes a sending decision autonomously. Calendar invitations follow the same shape behind their own switch, `OUTLOOK_ALLOW_INVITATIONS=true`: an event is created without attendees (Graph would send on create), and only an explicit `ol_calendar_send_invitations(event_id)` adds them. See [`proposals/0005-calendar-invitations.md`](proposals/0005-calendar-invitations.md).
 - **Not a sync engine.** No local IMAP mirror, no offline cache. Each call hits Microsoft Graph live.
 - **Not a Teams / Files / OneNote MCP.** OneDrive personal works incidentally (overlap with sharepoint-mcp's surface). Teams chat, OneNote, Tasks: out of scope. Sibling MCPs if needed.
 - **Not an admin tool.** No mailbox provisioning, no permission management, no transport rules.
@@ -92,19 +92,31 @@ ol_email_send_draft(draft_id)
        exist in Drafts (from an earlier ol_email_create_draft call) and the human can
        review it in Outlook between create and send. v0.3+.
 
-ol_calendar_create_event_draft(subject, start, end, attendees?, body?, location?)
-    → creates a tentative event on the user's calendar; sets responseRequested=False
-       so no invitations are auto-sent. The user can review and either send invites
-       or convert the draft into a proper event manually in Outlook.
+ol_calendar_create_event_draft(subject, start, end, attendees?, optional_attendees?,
+                               resource_attendees?, online_meeting?, body?, location?)
+    → creates the event WITHOUT attendees (Graph sends invitations on create, always);
+       the planned attendees are kept per profile and returned. online_meeting=true
+       makes it a Teams meeting. Nobody is contacted.
+
+ol_calendar_update_event_draft(event_id, …)
+    → edits an unsent event; attendee changes stay local. Reaches nobody.
 
 ol_calendar_discard_event_draft(event_id)
-    → removes an event draft (only those created by this MCP profile)
+    → removes an event created by this MCP profile; refuses one that has attendees,
+       because the delete would send them a cancellation.
+
+ol_calendar_send_invitations(event_id)          [OUTLOOK_ALLOW_INVITATIONS=true]
+    → adds the planned attendees with one PATCH, which is when Graph sends.
+ol_calendar_update_meeting(event_id, …)         [OUTLOOK_ALLOW_INVITATIONS=true]
+    → changes a sent meeting; Graph sends updates / invitations / cancellations.
+ol_calendar_cancel_event(event_id, comment?)    [OUTLOOK_ALLOW_INVITATIONS=true]
+    → cancels with the comment when there are attendees, plain delete otherwise.
 ```
 
 ### Explicitly NOT exposed (by design)
 
 - `send_email` / `send_draft` (autonomous) — see `ol_email_send_draft` above for the explicit-send opt-in path; nothing in this server's tool surface sends without an explicit per-draft tool call.
-- `send_calendar_invitation` — calendar drafts use `responseRequested=false`, so no auto-emailing. The human clicks Send Invitation in Outlook manually.
+- Autonomous invitations — nothing sends a meeting request without an explicit `ol_calendar_send_invitations(event_id)` call, and that tool exists only with `OUTLOOK_ALLOW_INVITATIONS=true`.
 - `delete_email` / `archive_email` — read-only on inbox; user manages their own mailbox state.
 - Bulk operations on emails the user did not author or did not create as drafts via this MCP — defensive against fat-finger mass changes.
 

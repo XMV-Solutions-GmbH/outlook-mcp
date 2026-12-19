@@ -41,3 +41,4 @@ Each record is `NNNN-short-slug.md` and captures at minimum:
 | [0002](0002-group-mailboxes.md) | Read Microsoft 365 group mailboxes | Implemented |
 | [0003](0003-consented-scopes-cannot-be-narrowed.md) | The opt-in flags cannot narrow an already-consented token | Accepted |
 | [0004](0004-harness-credential-keep-alive.md) | Keep the harness credential alive with a scheduled run | Implemented |
+| [0005](0005-calendar-invitations.md) | Calendar invitations: create unsent, send on request | Implemented |

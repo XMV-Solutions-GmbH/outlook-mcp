@@ -19,6 +19,8 @@ import respx
 from outlook_mcp.auth import get_token
 from outlook_mcp.auth.tokens import CachedToken
 from outlook_mcp.draft_registry import DraftEntry, DraftRegistry
+from outlook_mcp.event_invitations import InvitationState, InvitationStore, PlannedAttendees
+from outlook_mcp.tools._events import EventStateError
 from outlook_mcp.tools.calendar_discard_event_draft import discard_event_draft
 from outlook_mcp.tools.email_update_draft import DraftNotOwnedError
 
@@ -75,6 +77,12 @@ def isolated_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+def _mock_event(attendees: list[dict[str, object]] | None = None) -> respx.Route:
+    return respx.get(url__startswith=GRAPH_URL).respond(
+        json={"id": "ev-1", "subject": "Quick chat", "attendees": attendees or []}
+    )
+
+
 def test_discard_unknown_event_raises_DraftNotOwnedError(
     fresh_token: None, isolated_registry: Path
 ) -> None:
@@ -90,6 +98,7 @@ def test_discard_owned_event_deletes_and_cleans_registry(
     fresh_token: None, isolated_registry: Path
 ) -> None:
     del fresh_token
+    _mock_event()
     respx.delete(GRAPH_URL).respond(204)
     discard_event_draft("ev-1")
     assert DraftRegistry(profile="default", base_dir=isolated_registry).get("ev-1") is None
@@ -98,8 +107,10 @@ def test_discard_owned_event_deletes_and_cleans_registry(
 @respx.mock
 def test_discard_event_404_treated_as_success(fresh_token: None, isolated_registry: Path) -> None:
     del fresh_token
-    respx.delete(GRAPH_URL).respond(404)
+    respx.get(url__startswith=GRAPH_URL).respond(404)
+    delete_route = respx.delete(GRAPH_URL).respond(404)
     discard_event_draft("ev-1")
+    assert not delete_route.called
     assert DraftRegistry(profile="default", base_dir=isolated_registry).get("ev-1") is None
 
 
@@ -108,6 +119,7 @@ def test_discard_event_500_propagates_and_keeps_registry(
     fresh_token: None, isolated_registry: Path
 ) -> None:
     del fresh_token
+    _mock_event()
     respx.delete(GRAPH_URL).respond(500)
     with pytest.raises(httpx.HTTPStatusError):
         discard_event_draft("ev-1")
@@ -117,6 +129,7 @@ def test_discard_event_500_propagates_and_keeps_registry(
 @respx.mock
 def test_discard_event_sends_user_agent(fresh_token: None, isolated_registry: Path) -> None:
     del fresh_token, isolated_registry
+    _mock_event()
     route = respx.delete(GRAPH_URL).respond(204)
     discard_event_draft("ev-1")
     headers = route.calls.last.request.headers
@@ -127,3 +140,29 @@ def test_discard_event_rejects_empty_id(fresh_token: None, isolated_registry: Pa
     del fresh_token, isolated_registry
     with pytest.raises(ValueError, match="non-empty"):
         discard_event_draft("")
+
+
+@respx.mock
+def test_discard_refuses_event_with_attendees_and_deletes_nothing(
+    fresh_token: None, isolated_registry: Path
+) -> None:
+    """Deleting a meeting in the organiser's calendar sends every
+    attendee a cancellation. The drafts tier must never reach anybody."""
+    del fresh_token
+    _mock_event([{"emailAddress": {"address": "anna@example.com"}, "type": "required"}])
+    delete_route = respx.delete(GRAPH_URL).respond(204)
+    with pytest.raises(EventStateError, match=r"anna@example\.com"):
+        discard_event_draft("ev-1")
+    assert not delete_route.called
+    assert DraftRegistry(profile="default", base_dir=isolated_registry).get("ev-1") is not None
+
+
+@respx.mock
+def test_discard_removes_the_invitation_record(fresh_token: None, isolated_registry: Path) -> None:
+    del fresh_token, isolated_registry
+    store = InvitationStore(profile="default")
+    store.put(InvitationState(event_id="ev-1", attendees=PlannedAttendees(required=("a@x.de",))))
+    _mock_event()
+    respx.delete(GRAPH_URL).respond(204)
+    discard_event_draft("ev-1")
+    assert store.get("ev-1") is None

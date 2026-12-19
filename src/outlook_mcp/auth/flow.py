@@ -104,6 +104,18 @@ ALLOW_DELETE_ENV = "OUTLOOK_ALLOW_DELETE"
 # belong to.
 ALLOW_GROUP_MAILBOXES_ENV = "OUTLOOK_ALLOW_GROUP_MAILBOXES"
 
+# Opt-in to sending calendar invitations, meeting updates and
+# cancellations (ol_calendar_send_invitations, ol_calendar_update_meeting,
+# ol_calendar_cancel_event). Separate from ALLOW_SEND on purpose: Graph
+# sends meeting mail under Calendars.ReadWrite, which the base scopes
+# already carry, so this flag adds no scope and changes no consent
+# screen. ALLOW_SEND governs Mail.Send; tying invitations to it would
+# make an operator who wants one also accept the other. Requires
+# ALLOW_DRAFTS=true, because an invitation is only ever sent for an
+# event this server created as a draft. See
+# docs/proposals/0005-calendar-invitations.md.
+ALLOW_INVITATIONS_ENV = "OUTLOOK_ALLOW_INVITATIONS"
+
 # `OUTLOOK_ALLOW_DRAFTS` and `OUTLOOK_ALLOW_SEND` MUST be set to
 # exactly "true" or "false" (case-insensitive, trimmed). Earlier
 # versions accepted any of {"1","true","yes","on"} as truthy and
@@ -306,6 +318,20 @@ def _consent_help_text(name: str, raw: str | None) -> str:
             f"  (unset)                                  — same as false\n\n"
             f"See README §Authentication for the design rationale."
         )
+    if name == ALLOW_INVITATIONS_ENV:
+        return (
+            f"ERROR: mcp-server-outlook got an invalid {ALLOW_INVITATIONS_ENV} "
+            f"value ({got}).\n\n"
+            f"This flag opts the server into sending calendar invitations, "
+            f"meeting updates and cancellations for events it created. It "
+            f"requires {ALLOW_DRAFTS_ENV}=true and adds no OAuth scope "
+            f"(Calendars.ReadWrite already covers meeting mail).\n\n"
+            f"Valid values:\n\n"
+            f'  "{ALLOW_INVITATIONS_ENV}": "true"   — register the invitation tools\n'
+            f'  "{ALLOW_INVITATIONS_ENV}": "false"  — events stay unsent (the safe default)\n'
+            f"  (unset)                             — same as false\n\n"
+            f"See README §Calendar invitations for the design rationale."
+        )
     # ALLOW_DELETE_ENV
     return (
         f"ERROR: mcp-server-outlook got an invalid {ALLOW_DELETE_ENV} "
@@ -346,6 +372,8 @@ class ConsentConfig:
     # ConsentConfig was public, and a required fifth positional would
     # break every existing four-argument construction.
     group_mailboxes: bool = False
+    # Defaulted for the same reason as `group_mailboxes`.
+    invitations: bool = False
 
 
 def validate_consent_config() -> ConsentConfig:
@@ -362,6 +390,8 @@ def validate_consent_config() -> ConsentConfig:
     - If `OUTLOOK_ALLOW_DRAFTS=true`, `OUTLOOK_ALLOW_SEND` MUST also be
       set to exactly `true` or `false`. (If DRAFTS=false, SEND is not
       checked — would be dead config anyway.)
+    - `OUTLOOK_ALLOW_INVITATIONS` is OPTIONAL like the two below, and
+      raises when it is `true` while `OUTLOOK_ALLOW_DRAFTS=false`.
     - `OUTLOOK_ALLOW_SHARED_MAILBOXES` and `OUTLOOK_ALLOW_DELETE` are
       OPTIONAL: unset/empty = False (safe default; existing installs
       keep their behaviour). If set to any value other than exactly
@@ -373,12 +403,22 @@ def validate_consent_config() -> ConsentConfig:
     shared_mailboxes = _optional_strict_bool_env(ALLOW_SHARED_MAILBOXES_ENV)
     delete = _optional_strict_bool_env(ALLOW_DELETE_ENV)
     group_mailboxes = _optional_strict_bool_env(ALLOW_GROUP_MAILBOXES_ENV)
+    invitations = _optional_strict_bool_env(ALLOW_INVITATIONS_ENV)
+    if invitations and not drafts:
+        raise OutlookConsentNotConfiguredError(
+            f"ERROR: {ALLOW_INVITATIONS_ENV}=true requires {ALLOW_DRAFTS_ENV}=true "
+            f"(got {ALLOW_DRAFTS_ENV}=false).\n\n"
+            f"Invitations are only ever sent for events this server created "
+            f"with ol_calendar_create_event_draft, which is a draft tool. "
+            f"Set both, or neither."
+        )
     return ConsentConfig(
         drafts=drafts,
         send=send,
         shared_mailboxes=shared_mailboxes,
         delete=delete,
         group_mailboxes=group_mailboxes,
+        invitations=invitations,
     )
 
 
@@ -466,6 +506,7 @@ __all__ = [
     "ALLOW_DELETE_ENV",
     "ALLOW_DRAFTS_ENV",
     "ALLOW_GROUP_MAILBOXES_ENV",
+    "ALLOW_INVITATIONS_ENV",
     "ALLOW_SEND_ENV",
     "ALLOW_SHARED_MAILBOXES_ENV",
     "AUTHORITY_BASE",
